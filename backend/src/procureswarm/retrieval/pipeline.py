@@ -1,0 +1,210 @@
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from procureswarm.config import Settings
+from procureswarm.db.models import Document, DocumentChunk, Invoice, PurchaseHistory, Supplier
+from procureswarm.domain.enums import DocumentType, RetrievalStage
+from procureswarm.integrations.vultr.client import VultrInferenceClient, simple_embed
+
+
+class HybridRetriever:
+    def __init__(self, session: AsyncSession, settings: Settings) -> None:
+        self.session = session
+        self.settings = settings
+        self.vultr = VultrInferenceClient(settings)
+
+    async def retrieve(
+        self,
+        query: str,
+        stage: RetrievalStage,
+        document_types: list[DocumentType] | None = None,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        if stage in (RetrievalStage.PLANNING,) and "historical" in query.lower():
+            return await self._postgres_purchase_history(query, stage)
+
+        if "supplier profile" in query.lower() or "supplier risk" in query.lower():
+            return await self._postgres_suppliers(query, stage)
+
+        if "invoice" in query.lower() or stage == RetrievalStage.FINANCE:
+            pg_result = await self._postgres_invoices(query, stage)
+            if pg_result["results"]:
+                return pg_result
+
+        return await self._vector_search(query, stage, document_types, top_k)
+
+    async def _vector_search(
+        self,
+        query: str,
+        stage: RetrievalStage,
+        document_types: list[DocumentType] | None,
+        top_k: int,
+    ) -> dict[str, Any]:
+        query_embedding = simple_embed(query)
+
+        stmt = (
+            select(DocumentChunk, Document)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(DocumentChunk.embedding.isnot(None))
+        )
+        if document_types:
+            stmt = stmt.where(Document.document_type.in_([dt.value for dt in document_types]))
+
+        rows = (await self.session.execute(stmt)).all()
+
+        if not rows:
+            stmt = select(Document)
+            if document_types:
+                stmt = stmt.where(Document.document_type.in_([dt.value for dt in document_types]))
+            docs = (await self.session.execute(stmt)).scalars().all()
+            candidates = [(d.content or d.title, d) for d in docs if d.content]
+            if not candidates:
+                return {"source": "vector", "query": query, "stage": stage.value, "results": []}
+            texts = [c[0][:2000] for c in candidates]
+            reranked = await self.vultr.rerank(query, texts, top_n=top_k)
+            results = []
+            for r in reranked:
+                idx = r["index"]
+                doc = candidates[idx][1]
+                results.append(self._make_citation(doc, r["document"]["text"], r["relevance_score"], stage))
+            return {"source": "vector+vultron", "query": query, "stage": stage.value, "results": results}
+
+        def cosine(a: list[float], b: list[float]) -> float:
+            dot = sum(x * y for x, y in zip(a, b))
+            na = sum(x * x for x in a) ** 0.5
+            nb = sum(x * x for x in b) ** 0.5
+            return dot / (na * nb) if na and nb else 0
+
+        scored = []
+        for chunk, doc in rows:
+            emb = chunk.embedding
+            if emb is None:
+                continue
+            emb_list = list(emb) if not isinstance(emb, list) else emb
+            scored.append((cosine(query_embedding, emb_list), chunk, doc))
+        scored.sort(key=lambda x: -x[0])
+        candidates = scored[: top_k * 10]
+
+        if not candidates:
+            return {"source": "vector", "query": query, "stage": stage.value, "results": []}
+
+        candidate_texts = [c[1].content for c in candidates]
+        reranked = await self.vultr.rerank(query, candidate_texts, top_n=top_k)
+
+        results = []
+        for r in reranked:
+            _, chunk, doc = candidates[r["index"]]
+            results.append(
+                {
+                    "citation_id": f"cite_{str(chunk.id)[:8]}",
+                    "document_id": str(doc.id),
+                    "document_title": doc.title,
+                    "document_type": doc.document_type,
+                    "excerpt": chunk.content[:500],
+                    "relevance_score": r["relevance_score"],
+                    "chunk_index": chunk.chunk_index,
+                    "retrieval_stage": stage.value,
+                    "source": "vector+vultron",
+                }
+            )
+
+        return {"source": "vector+vultron", "query": query, "stage": stage.value, "results": results}
+
+    async def _postgres_purchase_history(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
+        stmt = select(PurchaseHistory).order_by(PurchaseHistory.purchase_date.desc()).limit(10)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        supplier_ids = {r.supplier_id for r in rows}
+        suppliers = {}
+        if supplier_ids:
+            sup_rows = (await self.session.execute(select(Supplier).where(Supplier.id.in_(supplier_ids)))).scalars().all()
+            suppliers = {s.id: s.name for s in sup_rows}
+
+        results = []
+        for row in rows:
+            results.append(
+                {
+                    "citation_id": f"ph_{str(row.id)[:8]}",
+                    "document_id": str(row.id),
+                    "document_title": f"PO {row.po_number}",
+                    "document_type": "PURCHASE_HISTORY",
+                    "excerpt": (
+                        f"{row.description}: {row.quantity} units @ ${float(row.unit_price_usd):.2f} "
+                        f"from {suppliers.get(row.supplier_id, 'Unknown')} on {row.purchase_date.date()}"
+                    ),
+                    "relevance_score": 4.5,
+                    "retrieval_stage": stage.value,
+                    "source": "postgres",
+                    "data": {
+                        "po_number": row.po_number,
+                        "quantity": row.quantity,
+                        "unit_price_usd": float(row.unit_price_usd),
+                        "supplier_name": suppliers.get(row.supplier_id),
+                    },
+                }
+            )
+        return {"source": "postgres", "query": query, "stage": stage.value, "results": results}
+
+    async def _postgres_invoices(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
+        stmt = select(Invoice).order_by(Invoice.invoice_date.desc()).limit(10)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        results = []
+        for row in rows:
+            results.append(
+                {
+                    "citation_id": f"inv_{str(row.id)[:8]}",
+                    "document_id": str(row.id),
+                    "document_title": f"Invoice {row.invoice_number}",
+                    "document_type": "INVOICE",
+                    "excerpt": (
+                        f"Invoice {row.invoice_number}: total ${float(row.total_usd):.2f} "
+                        f"(subtotal ${float(row.subtotal_usd):.2f}, shipping ${float(row.shipping_usd):.2f})"
+                    ),
+                    "relevance_score": 4.2,
+                    "retrieval_stage": stage.value,
+                    "source": "postgres",
+                }
+            )
+        return {"source": "postgres", "query": query, "stage": stage.value, "results": results}
+
+    async def _postgres_suppliers(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
+        stmt = select(Supplier).where(Supplier.is_active.is_(True))
+        rows = (await self.session.execute(stmt)).scalars().all()
+        results = []
+        for row in rows:
+            profile = row.profile or {}
+            results.append(
+                {
+                    "citation_id": f"sup_{str(row.id)[:8]}",
+                    "document_id": str(row.id),
+                    "document_title": f"Supplier Profile: {row.name}",
+                    "document_type": "SUPPLIER_PROFILE",
+                    "excerpt": (
+                        f"{row.name} ({row.tier}): reliability {row.reliability_score:.0%}, "
+                        f"risk {row.risk_score:.0%}. {profile.get('summary', '')}"
+                    ),
+                    "relevance_score": 4.0,
+                    "retrieval_stage": stage.value,
+                    "source": "postgres",
+                    "data": {
+                        "supplier_id": str(row.id),
+                        "name": row.name,
+                        "tier": row.tier,
+                        "risk_score": row.risk_score,
+                    },
+                }
+            )
+        return {"source": "postgres", "query": query, "stage": stage.value, "results": results}
+
+    def _make_citation(self, doc: Document, excerpt: str, score: float, stage: RetrievalStage) -> dict[str, Any]:
+        return {
+            "citation_id": f"cite_{str(doc.id)[:8]}",
+            "document_id": str(doc.id),
+            "document_title": doc.title,
+            "document_type": doc.document_type,
+            "excerpt": excerpt[:500],
+            "relevance_score": score,
+            "retrieval_stage": stage.value,
+            "source": "vector+vultron",
+        }
