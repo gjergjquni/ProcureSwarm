@@ -1,3 +1,7 @@
+"""Hybrid retrieval: coarse candidate recall + VultronRetriever ranking (not reasoning)."""
+
+from __future__ import annotations
+
 from typing import Any
 
 from sqlalchemy import select
@@ -10,6 +14,8 @@ from procureswarm.integrations.vultr.client import VultrInferenceClient, simple_
 
 
 class HybridRetriever:
+    """Workflow-driven retrieval. VultronRetriever ranks candidates; chat models never do retrieval."""
+
     def __init__(self, session: AsyncSession, settings: Settings) -> None:
         self.session = session
         self.settings = settings
@@ -22,18 +28,49 @@ class HybridRetriever:
         document_types: list[DocumentType] | None = None,
         top_k: int = 5,
     ) -> dict[str, Any]:
-        if stage in (RetrievalStage.PLANNING,) and "historical" in query.lower():
+        # Structured enterprise tables for history / invoices / supplier profiles
+        qlow = query.lower()
+        if stage == RetrievalStage.PLANNING and "historical" in qlow:
             return await self._postgres_purchase_history(query, stage)
-
-        if "supplier profile" in query.lower() or "supplier risk" in query.lower():
-            return await self._postgres_suppliers(query, stage)
-
-        if "invoice" in query.lower() or stage == RetrievalStage.FINANCE:
+        if "supplier profile" in qlow or "supplier risk" in qlow or stage == RetrievalStage.RISK:
+            pg = await self._postgres_suppliers(query, stage)
+            # Also pull risk-related documents via VultronRetriever
+            docs = await self._vector_search(query, stage, document_types or [DocumentType.RISK_REPORT], top_k)
+            if docs["results"]:
+                return {
+                    "source": "postgres+vultron",
+                    "query": query,
+                    "stage": stage.value,
+                    "results": pg["results"] + docs["results"],
+                }
+            return pg
+        if "invoice" in qlow or stage == RetrievalStage.FINANCE:
             pg_result = await self._postgres_invoices(query, stage)
-            if pg_result["results"]:
-                return pg_result
+            docs = await self._vector_search(query, stage, document_types, top_k)
+            return {
+                "source": "postgres+vultron",
+                "query": query,
+                "stage": stage.value,
+                "results": (pg_result["results"] or []) + (docs.get("results") or []),
+            }
 
         return await self._vector_search(query, stage, document_types, top_k)
+
+    async def retrieve_for_plan_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        stage_name = str(item.get("stage", "PLANNING")).upper()
+        try:
+            stage = RetrievalStage(stage_name)
+        except ValueError:
+            stage = RetrievalStage.PLANNING
+        types = None
+        if item.get("document_types"):
+            types = []
+            for t in item["document_types"]:
+                try:
+                    types.append(DocumentType(str(t).upper()))
+                except ValueError:
+                    continue
+        return await self.retrieve(item.get("query", ""), stage, types)
 
     async def _vector_search(
         self,
@@ -42,75 +79,81 @@ class HybridRetriever:
         document_types: list[DocumentType] | None,
         top_k: int,
     ) -> dict[str, Any]:
-        query_embedding = simple_embed(query)
-
+        # Coarse recall: all matching docs/chunks, then VultronRetriever ranks
         stmt = (
             select(DocumentChunk, Document)
             .join(Document, DocumentChunk.document_id == Document.id)
-            .where(DocumentChunk.embedding.isnot(None))
         )
         if document_types:
             stmt = stmt.where(Document.document_type.in_([dt.value for dt in document_types]))
 
         rows = (await self.session.execute(stmt)).all()
 
-        if not rows:
+        candidates: list[tuple[str, Document, DocumentChunk | None]] = []
+        if rows:
+            query_embedding = simple_embed(query)
+
+            def cosine(a: list[float], b: list[float]) -> float:
+                dot = sum(x * y for x, y in zip(a, b))
+                na = sum(x * x for x in a) ** 0.5
+                nb = sum(x * x for x in b) ** 0.5
+                return dot / (na * nb) if na and nb else 0
+
+            scored = []
+            for chunk, doc in rows:
+                emb = chunk.embedding
+                if emb is None:
+                    scored.append((0.0, chunk, doc))
+                    continue
+                emb_list = list(emb) if not isinstance(emb, list) else emb
+                scored.append((cosine(query_embedding, emb_list), chunk, doc))
+            scored.sort(key=lambda x: -x[0])
+            for _, chunk, doc in scored[: max(top_k * 8, 20)]:
+                candidates.append((chunk.content, doc, chunk))
+        else:
             stmt = select(Document)
             if document_types:
                 stmt = stmt.where(Document.document_type.in_([dt.value for dt in document_types]))
             docs = (await self.session.execute(stmt)).scalars().all()
-            candidates = [(d.content or d.title, d) for d in docs if d.content]
-            if not candidates:
-                return {"source": "vector", "query": query, "stage": stage.value, "results": []}
-            texts = [c[0][:2000] for c in candidates]
-            reranked = await self.vultr.rerank(query, texts, top_n=top_k)
-            results = []
-            for r in reranked:
-                idx = r["index"]
-                doc = candidates[idx][1]
-                results.append(self._make_citation(doc, r["document"]["text"], r["relevance_score"], stage))
-            return {"source": "vector+vultron", "query": query, "stage": stage.value, "results": results}
-
-        def cosine(a: list[float], b: list[float]) -> float:
-            dot = sum(x * y for x, y in zip(a, b))
-            na = sum(x * x for x in a) ** 0.5
-            nb = sum(x * x for x in b) ** 0.5
-            return dot / (na * nb) if na and nb else 0
-
-        scored = []
-        for chunk, doc in rows:
-            emb = chunk.embedding
-            if emb is None:
-                continue
-            emb_list = list(emb) if not isinstance(emb, list) else emb
-            scored.append((cosine(query_embedding, emb_list), chunk, doc))
-        scored.sort(key=lambda x: -x[0])
-        candidates = scored[: top_k * 10]
+            for d in docs:
+                if d.content:
+                    candidates.append((d.content[:2000], d, None))
 
         if not candidates:
-            return {"source": "vector", "query": query, "stage": stage.value, "results": []}
+            return {"source": "vultron", "query": query, "stage": stage.value, "results": []}
 
-        candidate_texts = [c[1].content for c in candidates]
-        reranked = await self.vultr.rerank(query, candidate_texts, top_n=top_k)
+        # Cap document length for rerank payload
+        texts = [c[0][:1500] for c in candidates]
+        reranked = await self.vultr.rerank(query, texts, top_n=top_k)
 
         results = []
         for r in reranked:
-            _, chunk, doc = candidates[r["index"]]
+            idx = r["index"]
+            if idx < 0 or idx >= len(candidates):
+                continue
+            text, doc, chunk = candidates[idx]
             results.append(
                 {
-                    "citation_id": f"cite_{str(chunk.id)[:8]}",
+                    "citation_id": f"cite_{str(chunk.id)[:8]}" if chunk else f"cite_{str(doc.id)[:8]}",
                     "document_id": str(doc.id),
                     "document_title": doc.title,
                     "document_type": doc.document_type,
-                    "excerpt": chunk.content[:500],
-                    "relevance_score": r["relevance_score"],
-                    "chunk_index": chunk.chunk_index,
+                    "excerpt": (r.get("document", {}) or {}).get("text") or text[:500],
+                    "relevance_score": float(r.get("relevance_score", 0)),
+                    "chunk_index": chunk.chunk_index if chunk else 0,
                     "retrieval_stage": stage.value,
-                    "source": "vector+vultron",
+                    "source": "vultron_retriever",
+                    "retriever_model": self.settings.vultr_rerank_model,
                 }
             )
 
-        return {"source": "vector+vultron", "query": query, "stage": stage.value, "results": results}
+        return {
+            "source": "vultron_retriever",
+            "query": query,
+            "stage": stage.value,
+            "results": results,
+            "candidate_count": len(candidates),
+        }
 
     async def _postgres_purchase_history(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
         stmt = select(PurchaseHistory).order_by(PurchaseHistory.purchase_date.desc()).limit(10)
@@ -196,15 +239,3 @@ class HybridRetriever:
                 }
             )
         return {"source": "postgres", "query": query, "stage": stage.value, "results": results}
-
-    def _make_citation(self, doc: Document, excerpt: str, score: float, stage: RetrievalStage) -> dict[str, Any]:
-        return {
-            "citation_id": f"cite_{str(doc.id)[:8]}",
-            "document_id": str(doc.id),
-            "document_title": doc.title,
-            "document_type": doc.document_type,
-            "excerpt": excerpt[:500],
-            "relevance_score": score,
-            "retrieval_stage": stage.value,
-            "source": "vector+vultron",
-        }

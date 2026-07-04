@@ -120,7 +120,13 @@ async def get_workflow_state(workflow_id: uuid.UUID, db: Annotated[AsyncSession,
 @router.get("/workflow/{workflow_id}/retrieval")
 async def get_retrieval(workflow_id: uuid.UUID, db: Annotated[AsyncSession, Depends(get_db)]):
     result = await db.execute(select(RetrievalResult).where(RetrievalResult.workflow_id == workflow_id))
-    return result.scalars().all()
+    rows = result.scalars().all()
+    if rows:
+        return rows
+    workflow = await db.get(Workflow, workflow_id)
+    if not workflow or not workflow.state_snapshot:
+        return []
+    return workflow.state_snapshot.get("retrieval_results", [])
 
 
 @router.get("/workflow/{workflow_id}/negotiation")
@@ -139,10 +145,14 @@ async def get_negotiation(workflow_id: uuid.UUID, db: Annotated[AsyncSession, De
         if o.supplier_id not in supplier_names:
             s = await db.get(Supplier, o.supplier_id)
             supplier_names[o.supplier_id] = s.name if s else "Unknown"
+    workflow = await db.get(Workflow, workflow_id)
+    snap_neg = ((workflow.state_snapshot or {}) if workflow else {}).get("negotiation", {})
     return {
         "session_id": str(session.id),
         "status": session.status,
         "current_round": session.current_round,
+        "board_posts": snap_neg.get("board_posts", []),
+        "threads": snap_neg.get("threads", []),
         "offers": [
             {
                 "id": str(o.id),

@@ -1,18 +1,27 @@
+"""Vultr Serverless Inference: chat helpers + VultronRetriever rerank (retrieval only)."""
+
+from __future__ import annotations
+
 import hashlib
-import json
+import logging
 import re
 from typing import Any
 
 import httpx
 
 from procureswarm.config import Settings
+from procureswarm.integrations.llm.client import extract_message_text
+
+logger = logging.getLogger(__name__)
 
 
 class VultrInferenceClient:
+    """Low-level Vultr client. VultronRetriever is used ONLY for document ranking."""
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.base_url = settings.vultr_inference_base_url.rstrip("/")
-        self.api_key = settings.vultr_api_key
+        self.api_key = settings.inference_api_key
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -20,16 +29,20 @@ class VultrInferenceClient:
             "Content-Type": "application/json",
         }
 
+    @property
+    def live(self) -> bool:
+        return bool(self.api_key) and not self.settings.demo_mode
+
     async def chat_completion(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         model: str | None = None,
         temperature: float = 0.3,
         max_tokens: int = 2048,
         tools: list[dict[str, Any]] | None = None,
     ) -> str:
-        if not self.settings.use_vultr:
-            return self._demo_completion(messages)
+        if not self.live:
+            return "Demo mode — enable VULTR_INFERENCE_API_KEY and set DEMO_MODE=false."
 
         payload: dict[str, Any] = {
             "model": model or self.settings.vultr_chat_model,
@@ -50,7 +63,7 @@ class VultrInferenceClient:
             resp.raise_for_status()
             data = resp.json()
             message = data["choices"][0]["message"]
-            return message.get("content") or ""
+            return extract_message_text(message)
 
     async def rerank(
         self,
@@ -59,12 +72,14 @@ class VultrInferenceClient:
         top_n: int = 5,
         model: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Rank documents with VultronRetriever (/v1/rerank). Not a reasoning model."""
         if not documents:
             return []
 
-        if not self.settings.use_vultr:
+        if not self.live:
             return self._demo_rerank(query, documents, top_n)
 
+        # VultronRetriever accepts plain text strings for text docs
         payload = {
             "model": model or self.settings.vultr_rerank_model,
             "query": query,
@@ -72,7 +87,54 @@ class VultrInferenceClient:
             "top_n": min(top_n, len(documents)),
         }
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/rerank",
+                headers=self._headers(),
+                json=payload,
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results", [])
+            # Normalize shape
+            normalized = []
+            for r in results:
+                doc = r.get("document") or {}
+                text = doc.get("text") if isinstance(doc, dict) else str(doc)
+                if text is None and isinstance(doc, dict):
+                    text = documents[r["index"]] if r.get("index", -1) < len(documents) else ""
+                normalized.append(
+                    {
+                        "index": r["index"],
+                        "relevance_score": float(r.get("relevance_score", 0)),
+                        "document": {"text": text or documents[r["index"]]},
+                    }
+                )
+            return normalized
+
+    async def rerank_images(
+        self,
+        query: str,
+        image_data_uris: list[str],
+        top_n: int = 5,
+        model: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Rank page images with VultronRetriever (visual retrieval, no OCR)."""
+        if not image_data_uris:
+            return []
+        if not self.live:
+            return [{"index": i, "relevance_score": 3.0 - i * 0.1, "document": {"text": f"page_{i}"}} for i in range(min(top_n, len(image_data_uris)))]
+
+        docs = [
+            {"content": [{"type": "image_url", "image_url": {"url": uri}}]}
+            for uri in image_data_uris
+        ]
+        payload = {
+            "model": model or self.settings.vultr_rerank_model,
+            "query": query,
+            "documents": docs,
+            "top_n": min(top_n, len(docs)),
+        }
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 f"{self.base_url}/rerank",
                 headers=self._headers(),
@@ -95,28 +157,9 @@ class VultrInferenceClient:
             for idx, score in scored[:top_n]
         ]
 
-    def _demo_completion(self, messages: list[dict[str, str]]) -> str:
-        system = next((m["content"] for m in messages if m["role"] == "system"), "")
-        user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
-
-        if "JSON" in system or "json" in user.lower():
-            seed = int(hashlib.md5(user.encode()).hexdigest()[:8], 16)
-            return json.dumps(
-                {
-                    "summary": "Procurement plan for IT hardware refresh",
-                    "retrieval_tasks": [
-                        {"stage": "PLANNING", "query": "procurement policy IT hardware", "source": "vector"},
-                        {"stage": "PLANNING", "query": "historical laptop purchases", "source": "postgres"},
-                    ],
-                    "negotiation_strategy": {"max_rounds": 4, "priority": ["price", "warranty", "delivery"]},
-                    "seed": seed % 1000,
-                }
-            )
-        return "Analysis complete. Proceeding with enterprise procurement workflow."
-
 
 def simple_embed(text: str, dim: int = 384) -> list[float]:
-    """Deterministic local embedding for demo when Vultr embeddings unavailable."""
+    """Deterministic local embedding for coarse candidate recall before VultronRetriever."""
     vec = [0.0] * dim
     tokens = re.findall(r"\w+", text.lower())
     for token in tokens:

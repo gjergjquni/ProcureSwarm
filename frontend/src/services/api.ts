@@ -27,6 +27,7 @@ export interface ProcurementRequest {
 
 export const api = {
   health: () => fetchJson<{ status: string; demo_mode: boolean }>('/health'),
+  diagnostics: () => fetchJson<any>('/health/diagnostics'),
   createRequest: (data: ProcurementRequest) =>
     fetchJson<{ request_id: string; workflow_id: string; status: string; message: string }>(
       '/v1/procurement/request',

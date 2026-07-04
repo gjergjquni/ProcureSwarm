@@ -92,18 +92,30 @@ def check_compliance(
     is_preferred: bool = False,
 ) -> dict[str, Any]:
     violations: list[str] = []
+    notes: list[str] = []
     tier_order = {"TIER_1": 1, "TIER_2": 2, "TIER_3": 3}
     if tier_order.get(supplier_tier, 3) > tier_order.get(required_tier, 1):
         violations.append(f"Supplier tier {supplier_tier} does not meet required {required_tier}")
+    # Over-threshold spend needs higher approval — not an automatic hard fail
     if total_cost > approval_threshold:
-        violations.append(f"Purchase ${total_cost:,.0f} exceeds approval threshold ${approval_threshold:,.0f}")
+        notes.append(
+            f"Purchase ${total_cost:,.0f} requires elevated approval "
+            f"(threshold ${approval_threshold:,.0f})"
+        )
     score = 100.0 - len(violations) * 25
     if is_preferred:
         score = min(100, score + 5)
+    if total_cost > approval_threshold:
+        approval_level = "DIRECTOR"
+    elif total_cost > 25000:
+        approval_level = "PROCUREMENT_MANAGER"
+    else:
+        approval_level = "MANAGER"
     return {
         "compliance_score": max(0, score),
         "violations": violations,
+        "notes": notes,
         "passed": len(violations) == 0,
-        "approval_level": "DIRECTOR" if total_cost > approval_threshold else "MANAGER",
+        "approval_level": approval_level,
         "is_preferred_supplier": is_preferred,
     }

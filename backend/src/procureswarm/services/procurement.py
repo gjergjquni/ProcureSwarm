@@ -59,7 +59,13 @@ class ProcurementService:
         return request, workflow
 
     async def execute_workflow(self, workflow: Workflow, request: ProcurementRequest) -> Workflow:
-        engine = WorkflowEngine(self.session, self.settings)
+        counters = {"events": 0, "retrieval": 0, "agents": 0}
+
+        async def on_checkpoint(state: dict[str, Any]) -> None:
+            await self._checkpoint_workflow(workflow, state, counters)
+            await self.session.commit()
+
+        engine = WorkflowEngine(self.session, self.settings, on_checkpoint=on_checkpoint)
         request_dict = {
             "title": request.title,
             "description": request.description,
@@ -70,20 +76,27 @@ class ProcurementService:
         state = new_state(str(workflow.id), str(request.id), request_dict)
         workflow.status = WorkflowStatus.PLANNING.value
         workflow.started_at = datetime.utcnow()
+        workflow.current_node = "planning"
         await self.session.flush()
+        await on_checkpoint(state)
 
         final_state = await engine.run_until_approval(state)
-        await self._persist_state(workflow, final_state)
+        await self._persist_artifacts(workflow, final_state, counters)
+        await self.session.commit()
         return workflow
 
-    async def _persist_state(self, workflow: Workflow, state: dict[str, Any]) -> None:
+    async def _checkpoint_workflow(
+        self, workflow: Workflow, state: dict[str, Any], counters: dict[str, int]
+    ) -> None:
+        """Live progress: update workflow row + append new events/retrieval/agent rows."""
         workflow.status = state.get("status", workflow.status)
         workflow.current_node = state.get("current_node")
         workflow.plan = state.get("plan")
         workflow.strategy = state.get("strategy")
         workflow.state_snapshot = dict(state)
 
-        for event in state.get("events", []):
+        events = state.get("events", [])
+        for event in events[counters["events"] :]:
             self.session.add(
                 WorkflowEvent(
                     workflow_id=workflow.id,
@@ -92,8 +105,9 @@ class ProcurementService:
                     payload=event,
                 )
             )
+        counters["events"] = len(events)
 
-        for retrieval in state.get("retrieval_results", []):
+        for retrieval in state.get("retrieval_results", [])[counters["retrieval"] :]:
             self.session.add(
                 RetrievalResult(
                     workflow_id=workflow.id,
@@ -103,6 +117,25 @@ class ProcurementService:
                     results=retrieval.get("results", []),
                 )
             )
+        counters["retrieval"] = len(state.get("retrieval_results", []))
+
+        for msg in state.get("agent_messages", [])[counters["agents"] :]:
+            self.session.add(
+                AgentRun(
+                    workflow_id=workflow.id,
+                    agent_name=msg.get("agent", "unknown"),
+                    node_name=msg.get("agent"),
+                    output_summary=msg.get("message"),
+                    status="SUCCESS",
+                )
+            )
+        counters["agents"] = len(state.get("agent_messages", []))
+
+    async def _persist_artifacts(
+        self, workflow: Workflow, state: dict[str, Any], counters: dict[str, int]
+    ) -> None:
+        """Final persistence: negotiation session, recommendation (events already checkpointed)."""
+        await self._checkpoint_workflow(workflow, state, counters)
 
         negotiation = state.get("negotiation", {})
         if negotiation.get("offers"):
@@ -117,12 +150,16 @@ class ProcurementService:
             await self.session.flush()
 
             for event in negotiation.get("events", []):
+                msg = event.get("message") or event.get("note") or event.get("text") or ""
+                if not msg:
+                    speaker = event.get("speaker") or event.get("buyer_name") or event.get("supplier_name") or "agent"
+                    msg = f"{event.get('event_type', 'MESSAGE')} from {speaker}"
                 self.session.add(
                     NegotiationEvent(
                         session_id=session.id,
                         supplier_id=uuid.UUID(event["supplier_id"]) if event.get("supplier_id") else None,
                         event_type=event.get("event_type", "MESSAGE"),
-                        message=event.get("message", ""),
+                        message=msg,
                         payload={k: v for k, v in event.items() if k not in ("message", "event_type")},
                     )
                 )
@@ -146,34 +183,33 @@ class ProcurementService:
 
         recommendation = state.get("recommendation")
         if recommendation:
-            self.session.add(
-                Recommendation(
-                    workflow_id=workflow.id,
-                    supplier_id=uuid.UUID(recommendation["recommended_supplier_id"]),
-                    confidence=recommendation["confidence"],
-                    overall_score=recommendation["overall_score"],
-                    explanation=recommendation["explanation"],
-                    pros=recommendation.get("pros", []),
-                    cons=recommendation.get("cons", []),
-                    savings_usd=recommendation.get("savings_usd"),
-                    score_breakdown=recommendation.get("score_breakdown", {}),
-                    citations=recommendation.get("citations", []),
+            existing = (
+                await self.session.execute(
+                    select(Recommendation).where(Recommendation.workflow_id == workflow.id)
                 )
-            )
-
-        for msg in state.get("agent_messages", []):
-            self.session.add(
-                AgentRun(
-                    workflow_id=workflow.id,
-                    agent_name=msg.get("agent", "unknown"),
-                    node_name=msg.get("agent"),
-                    output_summary=msg.get("message"),
-                    status="SUCCESS",
+            ).scalar_one_or_none()
+            if not existing:
+                self.session.add(
+                    Recommendation(
+                        workflow_id=workflow.id,
+                        supplier_id=uuid.UUID(recommendation["recommended_supplier_id"]),
+                        confidence=recommendation["confidence"],
+                        overall_score=recommendation["overall_score"],
+                        explanation=recommendation["explanation"],
+                        pros=recommendation.get("pros", []),
+                        cons=recommendation.get("cons", []),
+                        savings_usd=recommendation.get("savings_usd"),
+                        score_breakdown=recommendation.get("score_breakdown", {}),
+                        citations=recommendation.get("citations", []),
+                    )
                 )
-            )
 
         if state.get("status") == WorkflowStatus.COMPLETED.value:
             workflow.completed_at = datetime.utcnow()
+
+    async def _persist_state(self, workflow: Workflow, state: dict[str, Any]) -> None:
+        counters = {"events": 0, "retrieval": 0, "agents": 0}
+        await self._persist_artifacts(workflow, state, counters)
 
     async def process_approval(
         self, workflow_id: uuid.UUID, decision: str, comments: str | None = None
@@ -200,14 +236,23 @@ class ProcurementService:
         elif decision == ApprovalDecision.REJECTED.value:
             workflow.status = WorkflowStatus.REJECTED.value
         elif decision == ApprovalDecision.RENEGOTIATE.value:
-            engine = WorkflowEngine(self.session, self.settings)
+            counters = {"events": 0, "retrieval": 0, "agents": 0}
+
+            async def on_checkpoint(state: dict[str, Any]) -> None:
+                await self._checkpoint_workflow(workflow, state, counters)
+                await self.session.commit()
+
+            engine = WorkflowEngine(self.session, self.settings, on_checkpoint=on_checkpoint)
             snapshot["approval"] = None
             snapshot = await engine.run_until_approval(snapshot)
             workflow.status = snapshot.get("status", WorkflowStatus.AWAITING_APPROVAL.value)
+            await self._persist_artifacts(workflow, snapshot, counters)
+            return workflow
 
         workflow.state_snapshot = snapshot
         workflow.current_node = snapshot.get("current_node")
-        await self._persist_state(workflow, snapshot)
+        counters = {"events": 0, "retrieval": 0, "agents": 0}
+        await self._checkpoint_workflow(workflow, snapshot, counters)
         return workflow
 
     async def get_workflow(self, workflow_id: uuid.UUID) -> Workflow | None:

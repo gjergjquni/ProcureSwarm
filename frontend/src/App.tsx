@@ -22,12 +22,17 @@ import { cn } from '@/lib/utils'
 
 type View = 'dashboard' | 'workflow' | 'negotiation' | 'analysis' | 'documents' | 'logs'
 
-const DEMO_REQUEST = {
+const DEFAULT_REQUEST = {
   title: '100x Dell Latitude 7450 Laptops',
   description: 'Engineering team refresh Q3 2026',
   category: 'IT_HARDWARE',
   line_items: [{ description: 'Dell Latitude 7450, i7, 32GB RAM, 512GB SSD', quantity: 100, unit_of_measure: 'EA' }],
   constraints: { budget_usd: 90000, delivery_days_max: 21, warranty_years_min: 3, preferred_supplier_tier: 'TIER_1' },
+}
+
+function asOfferList(negotiation: any, state: any): any[] {
+  const raw = negotiation?.offers ?? state?.negotiation?.offers
+  return Array.isArray(raw) ? raw : Object.values(raw || {})
 }
 
 const NODE_ICONS: Record<string, typeof Bot> = {
@@ -65,6 +70,18 @@ export default function App() {
   const [loading, setLoading] = useState(false)
   const [polling, setPolling] = useState(false)
   const [approvalComments, setApprovalComments] = useState('')
+  const [health, setHealth] = useState<any>(null)
+  const [diagnostics, setDiagnostics] = useState<any>(null)
+  const [liveHint, setLiveHint] = useState<string | null>(null)
+  const [form, setForm] = useState({
+    title: DEFAULT_REQUEST.title,
+    description: DEFAULT_REQUEST.description,
+    quantity: 100,
+    budget_usd: 90000,
+    delivery_days_max: 21,
+    warranty_years_min: 3,
+    item: DEFAULT_REQUEST.line_items[0].description,
+  })
 
   const refresh = useCallback(async (id: string) => {
     try {
@@ -87,16 +104,38 @@ export default function App() {
       setFinance(fin)
       setRisk(rsk)
       setCompliance(comp)
-      setRetrieval(ret)
+      setRetrieval(ret.length ? ret : (st?.retrieval_results || []))
       setEvents(evts)
       setAgents(agt)
+
+      const latestEvent = evts.length ? evts[evts.length - 1] : null
+      const negRound = st?.negotiation?.current_round
+      const negEvents = st?.negotiation?.events?.length || 0
+      if (wf.status === 'AWAITING_APPROVAL') {
+        setLiveHint('Decision ready — human approval required (see bar below)')
+      } else if (wf.current_node === 'negotiation_swarm') {
+        setLiveHint(
+          `Negotiating round ${negRound || '?'} · ${negEvents} messages · board ${(st?.negotiation?.board_posts || []).length} posts`
+        )
+      } else if (latestEvent?.payload?.message) {
+        setLiveHint(latestEvent.payload.message)
+      } else if (wf.current_node) {
+        setLiveHint(`Running: ${wf.current_node.replace(/_/g, ' ')}`)
+      }
+
+      const recFromState = st?.recommendation
       if (['AWAITING_APPROVAL', 'COMPLETED', 'APPROVED'].includes(wf.status)) {
         try {
           const rec = await api.getRecommendation(id)
           setRecommendation(rec)
-        } catch { /* not ready */ }
+        } catch {
+          if (recFromState) setRecommendation(recFromState)
+        }
+      } else if (recFromState) {
+        setRecommendation(recFromState)
       }
-      if (['COMPLETED', 'AWAITING_APPROVAL', 'APPROVED'].includes(wf.status)) {
+
+      if (['COMPLETED', 'REJECTED'].includes(wf.status)) {
         setPolling(false)
       }
     } catch (e) {
@@ -107,6 +146,8 @@ export default function App() {
   useEffect(() => {
     api.getSuppliers().then(setSuppliers).catch(console.error)
     api.getDocuments().then(setDocuments).catch(console.error)
+    api.health().then(setHealth).catch(console.error)
+    api.diagnostics().then(setDiagnostics).catch(console.error)
   }, [])
 
   useEffect(() => {
@@ -118,8 +159,21 @@ export default function App() {
   const startDemo = async () => {
     setLoading(true)
     try {
-      const res = await api.createRequest(DEMO_REQUEST)
+      const payload = {
+        title: form.title,
+        description: form.description,
+        category: 'IT_HARDWARE',
+        line_items: [{ description: form.item, quantity: Number(form.quantity), unit_of_measure: 'EA' }],
+        constraints: {
+          budget_usd: Number(form.budget_usd),
+          delivery_days_max: Number(form.delivery_days_max),
+          warranty_years_min: Number(form.warranty_years_min),
+          preferred_supplier_tier: 'TIER_1',
+        },
+      }
+      const res = await api.createRequest(payload)
       setWorkflowId(res.workflow_id)
+      setRecommendation(null)
       setPolling(true)
       setView('workflow')
       setTimeout(() => refresh(res.workflow_id), 500)
@@ -135,6 +189,12 @@ export default function App() {
     setLoading(true)
     try {
       await api.submitApproval(workflowId, decision, approvalComments)
+      if (decision === 'RENEGOTIATE') {
+        setPolling(true)
+        setLiveHint('Renegotiation started…')
+      } else {
+        setPolling(false)
+      }
       await refresh(workflowId)
     } catch (e) {
       alert(String(e))
@@ -146,6 +206,12 @@ export default function App() {
   const progress = graph?.nodes
     ? Math.round((graph.nodes.filter((n: any) => n.status === 'completed').length / graph.nodes.length) * 100)
     : 0
+
+  const showApproval =
+    workflow?.status === 'AWAITING_APPROVAL' &&
+    (recommendation || state?.recommendation)
+
+  const activeRec = recommendation || state?.recommendation
 
   const nav = [
     { id: 'dashboard' as View, label: 'Dashboard', icon: LayoutDashboard },
@@ -212,7 +278,69 @@ export default function App() {
           )}
         </header>
 
-        <div className="p-8 space-y-6">
+        {(polling || liveHint) && (
+          <div className="sticky top-[73px] z-10 border-b border-primary/30 bg-primary/5 px-8 py-3">
+            <div className="flex items-start gap-3">
+              <Activity className={cn('h-4 w-4 mt-0.5 shrink-0', polling && 'animate-pulse text-primary')} />
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium text-primary">Live activity</p>
+                <p className="text-sm text-muted-foreground truncate">{liveHint || 'Starting workflow…'}</p>
+                {events.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2 max-h-20 overflow-auto">
+                    {events.slice(-6).map((e: any) => (
+                      <span key={e.id} className="text-xs rounded-full border border-border bg-background px-2 py-0.5">
+                        {e.node_name || e.event_type}: {(e.payload?.message || e.event_type || '').slice(0, 60)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {workflow?.current_node === 'negotiation_swarm' && (
+                <Button variant="outline" size="sm" onClick={() => setView('negotiation')}>
+                  View negotiation
+                </Button>
+              )}
+              {workflow?.current_node?.startsWith('retrieve') && (
+                <Button variant="outline" size="sm" onClick={() => setView('workflow')}>
+                  View retrieval
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showApproval && (
+          <div className="sticky bottom-0 z-20 border-t-2 border-primary bg-background/95 backdrop-blur px-8 py-4 shadow-lg">
+            <div className="flex flex-col lg:flex-row lg:items-center gap-4">
+              <div className="flex-1">
+                <p className="font-semibold text-primary flex items-center gap-2">
+                  <CheckCircle2 className="h-5 w-5" />
+                  Human approval required
+                </p>
+                <p className="text-sm text-muted-foreground mt-1">
+                  Recommend: {activeRec?.supplier_name || activeRec?.recommended_supplier_name} ·{' '}
+                  {((activeRec?.confidence || 0) * 100).toFixed(0)}% confidence ·{' '}
+                  Score {activeRec?.overall_score}
+                </p>
+              </div>
+              <textarea
+                className="w-full lg:w-64 rounded-md border border-border bg-secondary/30 p-2 text-sm"
+                placeholder="Comments (optional)"
+                value={approvalComments}
+                onChange={(e) => setApprovalComments(e.target.value)}
+                rows={1}
+              />
+              <div className="flex gap-2 shrink-0">
+                <Button onClick={() => handleApproval('APPROVED')} disabled={loading}>Approve</Button>
+                <Button variant="destructive" onClick={() => handleApproval('REJECTED')} disabled={loading}>Reject</Button>
+                <Button variant="outline" onClick={() => handleApproval('RENEGOTIATE')} disabled={loading}>Renegotiate</Button>
+                <Button variant="ghost" size="sm" onClick={() => setView('analysis')}>Details</Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className={cn('p-8 space-y-6', showApproval && 'pb-32')}>
           <AnimatePresence mode="wait">
             {view === 'dashboard' && (
               <motion.div key="dash" initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} className="space-y-6">
@@ -242,11 +370,55 @@ export default function App() {
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <p className="text-muted-foreground">
-                      ProcureSwarm automates procurement with planning, multi-stage retrieval, parallel negotiation,
-                      finance/risk/compliance evaluation, and human-in-the-loop approval — grounded in enterprise documents.
+                      Live Vultr agents plan, retrieve documents multiple times via VultronRetriever, negotiate in parallel,
+                      call finance/risk/compliance tools, and produce an explainable recommendation for human approval.
                     </p>
+                    {health && (
+                      <div className="rounded-lg border border-border bg-secondary/30 p-3 text-xs space-y-1">
+                        <p>
+                          Provider: <span className="text-primary font-medium">{health.provider}</span>
+                          {' · '}Live LLM: <span className="text-primary font-medium">{String(health.live_llm)}</span>
+                        </p>
+                        {health.models && (
+                          <p className="text-muted-foreground">
+                            Reasoning: {health.models.reasoning} · Retriever: {health.models.retriever}
+                          </p>
+                        )}
+                        {diagnostics && (
+                          <p className={cn('font-medium', diagnostics.status === 'ok' ? 'text-green-400' : 'text-amber-400')}>
+                            API diagnostics: {diagnostics.status} · DB {diagnostics.checks?.database?.ok ? '✓' : '✗'}
+                            {!diagnostics.checks?.vultr_chat?.skipped && (
+                              <> · Vultr chat {diagnostics.checks?.vultr_chat?.ok ? '✓' : '✗'}</>
+                            )}
+                            {!diagnostics.checks?.vultr_rerank?.skipped && (
+                              <> · Vultron rerank {diagnostics.checks?.vultr_rerank?.ok ? '✓' : '✗'}</>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {[
+                        ['title', 'Request title', form.title],
+                        ['description', 'Description', form.description],
+                        ['item', 'Line item', form.item],
+                        ['quantity', 'Quantity', form.quantity],
+                        ['budget_usd', 'Budget (USD)', form.budget_usd],
+                        ['delivery_days_max', 'Max delivery days', form.delivery_days_max],
+                        ['warranty_years_min', 'Min warranty years', form.warranty_years_min],
+                      ].map(([key, label, value]) => (
+                        <label key={key as string} className="text-sm space-y-1">
+                          <span className="text-muted-foreground">{label}</span>
+                          <input
+                            className="w-full rounded-md border border-border bg-secondary/30 px-3 py-2"
+                            value={value as string | number}
+                            onChange={(e) => setForm((f) => ({ ...f, [key as string]: e.target.value }))}
+                          />
+                        </label>
+                      ))}
+                    </div>
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                      {['Planning', 'Retrieval', 'Negotiation Swarm', 'Decision'].map((step) => (
+                      {['Planning', 'Multi-stage Retrieval', 'Negotiation Swarm', 'Decision + HITL'].map((step) => (
                         <div key={step} className="rounded-lg border border-border p-3 text-center text-sm">
                           {step}
                         </div>
@@ -325,14 +497,20 @@ export default function App() {
             {view === 'negotiation' && (
               <motion.div key="neg" initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="space-y-6">
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {(negotiation?.offers || Object.values(state?.negotiation?.offers || {})).map((offer: any, i: number) => (
+                  {asOfferList(negotiation, state).map((offer: any, i: number) => (
                     <motion.div key={i} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: i * 0.1 }}>
                       <Card className="border-primary/20">
                         <CardHeader className="pb-2">
                           <CardTitle className="text-base">{offer.supplier_name || 'Supplier'}</CardTitle>
+                          {offer.buyer_agent && (
+                            <p className="text-xs text-muted-foreground">Handled by {offer.buyer_agent}</p>
+                          )}
                         </CardHeader>
                         <CardContent className="space-y-2 text-sm">
-                          <div className="text-2xl font-bold text-primary">${offer.unit_price_usd?.toFixed(2)}<span className="text-sm font-normal text-muted-foreground">/unit</span></div>
+                          <div className="text-2xl font-bold text-primary">
+                            ${offer.unit_price_usd != null ? Number(offer.unit_price_usd).toFixed(2) : '—'}
+                            <span className="text-sm font-normal text-muted-foreground">/unit</span>
+                          </div>
                           <p>Warranty: {offer.warranty_years}yr · Delivery: {offer.delivery_days}d</p>
                           <p>Terms: {offer.payment_terms}</p>
                           {offer.extras && Object.keys(offer.extras).length > 0 && (
@@ -343,26 +521,87 @@ export default function App() {
                     </motion.div>
                   ))}
                 </div>
-                <Card>
-                  <CardHeader><CardTitle>Negotiation Timeline — Shared Intelligence</CardTitle></CardHeader>
-                  <CardContent className="space-y-2 max-h-96 overflow-auto">
-                    {(negotiation?.events || state?.negotiation?.events || []).map((e: any, i: number) => (
-                      <motion.div
-                        key={i}
-                        initial={{ opacity: 0, x: -10 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        transition={{ delay: i * 0.03 }}
-                        className={cn(
-                          'rounded-lg p-3 text-sm border',
-                          e.event_type === 'INTELLIGENCE' ? 'border-amber-500/30 bg-amber-500/5' : 'border-border'
-                        )}
-                      >
-                        <span className="text-xs text-primary font-mono mr-2">[{e.event_type}]</span>
-                        {e.message}
-                      </motion.div>
+
+                <Card className="border-amber-500/30">
+                  <CardHeader>
+                    <CardTitle>Shared Bid Board</CardTitle>
+                    <p className="text-xs text-muted-foreground">
+                      Buyer agents post competitor bids here. Other agents read this and pressure their supplier to outbid or improve terms.
+                    </p>
+                  </CardHeader>
+                  <CardContent className="space-y-2 max-h-64 overflow-auto">
+                    {(state?.negotiation?.board_posts || []).length === 0 && (
+                      <p className="text-sm text-muted-foreground">Board posts appear during negotiation…</p>
+                    )}
+                    {(state?.negotiation?.board_posts || []).map((p: any, i: number) => (
+                      <div key={i} className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-sm">
+                        <div className="flex justify-between gap-2 text-xs mb-1">
+                          <span className="text-amber-400 font-medium">{p.posted_by}</span>
+                          <span className="text-muted-foreground">Round {p.round}</span>
+                        </div>
+                        <p>{p.note || p.message}</p>
+                        <p className="text-xs text-primary mt-1">
+                          {p.supplier_name}: ${p.unit_price_usd}/unit · {p.warranty_years}yr · {p.delivery_days}d
+                        </p>
+                      </div>
                     ))}
                   </CardContent>
                 </Card>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {(state?.negotiation?.threads || []).map((thread: any) => (
+                    <Card key={thread.supplier_id}>
+                      <CardHeader className="pb-2">
+                        <CardTitle className="text-base">
+                          {thread.buyer_agent} ↔ {thread.supplier_name}
+                        </CardTitle>
+                      </CardHeader>
+                      <CardContent className="space-y-2 max-h-80 overflow-auto">
+                        {(thread.messages || []).filter((m: any) => m.event_type !== 'BOARD_POST').map((m: any, i: number) => (
+                          <div
+                            key={i}
+                            className={cn(
+                              'rounded-lg p-3 text-sm border',
+                              m.speaker === 'BUYER' ? 'border-primary/30 bg-primary/5' : 'border-border bg-secondary/30'
+                            )}
+                          >
+                            <div className="flex justify-between text-xs mb-1">
+                              <span className="font-medium text-primary">
+                                {m.speaker === 'BUYER' ? m.buyer_name : m.supplier_name}
+                              </span>
+                              <span className="text-muted-foreground">R{m.round}</span>
+                            </div>
+                            <p>{m.message}</p>
+                            {m.board_reference && (
+                              <p className="text-xs text-amber-400 mt-1">Leverage: {m.board_reference}</p>
+                            )}
+                          </div>
+                        ))}
+                      </CardContent>
+                    </Card>
+                  ))}
+                </div>
+
+                {!(state?.negotiation?.threads || []).length && (
+                  <Card>
+                    <CardHeader><CardTitle>Negotiation Timeline</CardTitle></CardHeader>
+                    <CardContent className="space-y-2 max-h-96 overflow-auto">
+                      {(negotiation?.events || state?.negotiation?.events || []).map((e: any, i: number) => (
+                        <div
+                          key={i}
+                          className={cn(
+                            'rounded-lg p-3 text-sm border',
+                            e.event_type === 'BOARD_POST' ? 'border-amber-500/30 bg-amber-500/5' :
+                            e.event_type === 'BUYER_MESSAGE' ? 'border-primary/30 bg-primary/5' : 'border-border'
+                          )}
+                        >
+                          <span className="text-xs text-primary font-mono mr-2">[{e.event_type}]</span>
+                          {e.message}
+                        </div>
+                      ))}
+                    </CardContent>
+                  </Card>
+                )}
               </motion.div>
             )}
 
@@ -377,6 +616,7 @@ export default function App() {
                           <p className="font-medium">{f.supplier_name}</p>
                           <p>TCO: ${f.tco?.tco_usd?.toLocaleString()}</p>
                           <p>Score: {f.finance_score}</p>
+                          {f.narrative && <p className="text-xs text-muted-foreground mt-1">{f.narrative}</p>}
                           <p className="text-xs text-muted-foreground">Tools: {f.tools_used?.join(', ')}</p>
                         </div>
                       ))}
@@ -413,12 +653,12 @@ export default function App() {
                 {recommendation && (
                   <Card className="border-primary/30">
                     <CardHeader>
-                      <CardTitle>Recommendation — {recommendation.supplier_name}</CardTitle>
+                      <CardTitle>Recommendation — {recommendation.supplier_name || recommendation.recommended_supplier_name}</CardTitle>
                     </CardHeader>
                     <CardContent className="space-y-4">
                       <div className="flex gap-6">
                         <div>
-                          <p className="text-3xl font-bold text-primary">{(recommendation.confidence * 100).toFixed(0)}%</p>
+                          <p className="text-3xl font-bold text-primary">{((recommendation.confidence || 0) * 100).toFixed(0)}%</p>
                           <p className="text-xs text-muted-foreground">Confidence</p>
                         </div>
                         <div>
@@ -454,23 +694,17 @@ export default function App() {
                         </div>
                       )}
                       {workflow?.status === 'AWAITING_APPROVAL' && (
-                        <div className="border-t border-border pt-4 space-y-3">
-                          <p className="font-medium">Human Approval Required</p>
-                          <textarea
-                            className="w-full rounded-md border border-border bg-secondary/30 p-3 text-sm"
-                            placeholder="Approval comments..."
-                            value={approvalComments}
-                            onChange={(e) => setApprovalComments(e.target.value)}
-                            rows={2}
-                          />
-                          <div className="flex gap-2">
-                            <Button onClick={() => handleApproval('APPROVED')} disabled={loading}>Approve</Button>
-                            <Button variant="destructive" onClick={() => handleApproval('REJECTED')} disabled={loading}>Reject</Button>
-                            <Button variant="outline" onClick={() => handleApproval('RENEGOTIATE')} disabled={loading}>Renegotiate</Button>
-                          </div>
-                        </div>
+                        <p className="text-sm text-primary border-t border-border pt-4">
+                          Use the approval bar at the bottom of the screen to Approve, Reject, or Renegotiate.
+                        </p>
                       )}
                     </CardContent>
+                  </Card>
+                )}
+                {!recommendation && workflow?.status === 'AWAITING_APPROVAL' && state?.recommendation && (
+                  <Card className="border-primary/30">
+                    <CardHeader><CardTitle>Recommendation loading…</CardTitle></CardHeader>
+                    <CardContent><p className="text-sm">Approval bar is available at the bottom of the screen.</p></CardContent>
                   </Card>
                 )}
               </motion.div>
