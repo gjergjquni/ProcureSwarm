@@ -1,7 +1,5 @@
 __pycache__/
 *.py[cod]
-*.db
-.env
 .venv/
 venv/
 node_modules/
@@ -11,3 +9,11 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local secrets by default — team demo env is committed under backend/
+.env
+!backend/.env
+
+# SQLite — commit seeded demo database for pull-and-run setup
+*.db
+!backend/procureswarm.db
