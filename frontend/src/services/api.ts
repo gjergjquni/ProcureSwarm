@@ -16,12 +16,14 @@ export interface ProcurementRequest {
   title: string
   description?: string
   category: string
+  industry: string
   line_items: { description: string; quantity: number; unit_of_measure: string }[]
   constraints: {
     budget_usd: number
     delivery_days_max: number
     warranty_years_min: number
     preferred_supplier_tier: string
+    industry?: string
   }
 }
 
@@ -44,6 +46,12 @@ export const api = {
   getRetrieval: (id: string) => fetchJson<any[]>(`/v1/workflow/${id}/retrieval`),
   getRecommendation: (id: string) => fetchJson<any>(`/v1/recommendation/${id}`),
   getAgents: (id: string) => fetchJson<any[]>(`/v1/workflow/${id}/agents`),
+  getBlackboard: (id: string) => fetchJson<any>(`/v1/workflow/${id}/blackboard`),
+  getChannels: (id: string) => fetchJson<any>(`/v1/integrations/channels/${id}`),
+  getSupplierIntegrations: () => fetchJson<any[]>('/v1/integrations/suppliers/config'),
+  getIntegrationConfig: () => fetchJson<any>('/v1/integrations/config'),
+  getTools: () => fetchJson<any>('/v1/tools'),
+  getRetrievalAudit: (id: string) => fetchJson<any>(`/v1/workflow/${id}/retrieval-audit`),
   submitApproval: (workflow_id: string, decision: string, comments?: string) =>
     fetchJson<any>('/v1/approval', {
       method: 'POST',

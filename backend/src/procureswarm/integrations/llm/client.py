@@ -200,6 +200,12 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
     ) -> str:
+        from procureswarm.integrations.vultr.auth import get_cached_inference_key, resolve_inference_api_key
+
+        api_key = await get_cached_inference_key(self.settings)
+        if not api_key:
+            api_key = self.settings.vultr_inference_api_key or await resolve_inference_api_key(self.settings)
+
         payload = {
             "model": model,
             "messages": messages,
@@ -210,7 +216,7 @@ class LLMClient:
             resp = await client.post(
                 f"{self.settings.vultr_inference_base_url.rstrip('/')}/chat/completions",
                 headers={
-                    "Authorization": f"Bearer {self.settings.inference_api_key}",
+                    "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
                 json=payload,

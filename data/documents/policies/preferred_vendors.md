@@ -2,7 +2,7 @@ ACME CORPORATION PREFERRED SUPPLIER LIST - IT HARDWARE
 Tier 1 (Preferred):
 - Dell Technologies (MSA-2024-DELL)
 - Lenovo Enterprise (MSA-2024-LENOVO)
-- TechSupply Global (MSA-2024-TSG)
+- Apple Inc. (MSA-2024-APPLE)
 
 Tier 2 (Approved):
 - HP Business Solutions (MSA-2024-HP)

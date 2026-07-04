@@ -16,12 +16,14 @@ class RequestConstraints(BaseModel):
     delivery_days_max: int = 21
     warranty_years_min: int = 3
     preferred_supplier_tier: str = "TIER_1"
+    industry: str = "GENERAL"
 
 
 class ProcurementRequestCreate(BaseModel):
     title: str
     description: str | None = None
-    category: str = "IT_HARDWARE"
+    category: str = "GENERAL"
+    industry: str = "GENERAL"
     line_items: list[LineItem]
     constraints: RequestConstraints
 

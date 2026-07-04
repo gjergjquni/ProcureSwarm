@@ -70,6 +70,7 @@ class ProcurementService:
             "title": request.title,
             "description": request.description,
             "category": request.category,
+            "industry": (request.constraints or {}).get("industry", request.category),
             "line_items": request.line_items,
             "constraints": request.constraints,
         }
@@ -120,12 +121,14 @@ class ProcurementService:
         counters["retrieval"] = len(state.get("retrieval_results", []))
 
         for msg in state.get("agent_messages", [])[counters["agents"] :]:
+            tools = msg.get("tools_used") or []
             self.session.add(
                 AgentRun(
                     workflow_id=workflow.id,
                     agent_name=msg.get("agent", "unknown"),
                     node_name=msg.get("agent"),
                     output_summary=msg.get("message"),
+                    tools_called=tools if isinstance(tools, list) else [],
                     status="SUCCESS",
                 )
             )

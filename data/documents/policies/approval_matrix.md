@@ -8,4 +8,4 @@ Category: IT Hardware
 | $25,001 - $50,000 | Procurement Director  | 3 quotes, competitive bidding   |
 | $50,001+          | CFO + Director        | Full RFP, compliance review     |
 
-Tier 1 Preferred Vendors: Dell Technologies, Lenovo Enterprise, TechSupply Global
+Tier 1 Preferred Vendors: Dell Technologies, Lenovo Enterprise, Apple Inc.

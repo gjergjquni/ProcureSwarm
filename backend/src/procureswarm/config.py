@@ -1,10 +1,19 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_BACKEND_ENV = Path(__file__).resolve().parents[2] / ".env"
+_ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+_ENV_FILES = tuple(str(p) for p in (_BACKEND_ENV, _ROOT_ENV) if p.is_file())
+
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=_ENV_FILES or ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
 
     database_url: str = "sqlite+aiosqlite:///./procureswarm.db"
     redis_url: str = "redis://localhost:6379/0"
@@ -31,6 +40,17 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     negotiation_max_rounds: int = 4
     negotiation_supplier_count: int = 4
+    vultr_vector_collection_id: str = ""
+    vultr_vector_collection_name: str = "procureswarm-enterprise-docs"
+
+    # Public URL for webhook callbacks (n8n async mode)
+    public_base_url: str = "http://localhost:8000"
+
+    # Per-supplier n8n webhook URLs — external supplier agents (one workflow each)
+    n8n_webhook_dell: str = ""
+    n8n_webhook_lenovo: str = ""
+    n8n_webhook_hp: str = ""
+    n8n_webhook_apple: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -38,12 +58,16 @@ class Settings(BaseSettings):
 
     @property
     def inference_api_key(self) -> str:
-        return self.vultr_inference_api_key or self.vultr_api_key
+        """Serverless Inference key only — never use VULTR_API_KEY (account key) here."""
+        return self.vultr_inference_api_key.strip()
 
     @property
     def use_live_llm(self) -> bool:
-        """Live agents when we have an inference key and demo mode is off."""
-        return bool(self.inference_api_key) and not self.demo_mode
+        """Live agents when we have inference or account key to resolve one."""
+        has_key = bool(
+            self.vultr_inference_api_key or self.vultr_api_key
+        )
+        return has_key and not self.demo_mode
 
     # Back-compat for older call sites
     @property

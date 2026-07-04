@@ -37,6 +37,7 @@ class DocumentType(str, enum.Enum):
 
 class RetrievalStage(str, enum.Enum):
     PLANNING = "PLANNING"
+    PLANNING_HISTORY = "PLANNING_HISTORY"
     NEGOTIATION = "NEGOTIATION"
     FINANCE = "FINANCE"
     RISK = "RISK"

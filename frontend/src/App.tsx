@@ -8,6 +8,7 @@ import { NegotiationActivity } from '@/components/negotiation/NegotiationActivit
 import { SupplierTable } from '@/components/negotiation/SupplierTable'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import { RetrievalAuditPanel } from '@/components/workflow/RetrievalAuditPanel'
 import { RetrievalList } from '@/components/workflow/RetrievalList'
 import { WorkflowStepper } from '@/components/workflow/WorkflowStepper'
 import { api } from '@/services/api'
@@ -53,6 +54,7 @@ export default function App() {
   const [polling, setPolling] = useState(false)
   const [approvalComments, setApprovalComments] = useState('')
   const [health, setHealth] = useState<any>(null)
+  const [diagnostics, setDiagnostics] = useState<any>(null)
   const [liveHint, setLiveHint] = useState<string | null>(null)
   const [form, setForm] = useState({
     title: DEFAULT_REQUEST.title,
@@ -92,6 +94,14 @@ export default function App() {
       const latestEvent = evts.length ? evts[evts.length - 1] : null
       if (wf.status === 'AWAITING_APPROVAL') {
         setLiveHint('Recommendation ready for your review.')
+      } else if (wf.current_node === 'evidence_gathering' || wf.current_node === 'supplemental_evidence') {
+        const audit = st?.retrieval_audit || []
+        const last = audit[audit.length - 1]
+        setLiveHint(
+          last?.query
+            ? `Retrieval Agent: "${last.query.slice(0, 50)}…" → ${last.hits ?? 0} docs (${last.goal})`
+            : 'Retrieval Agent searching enterprise documents via VultronRetriever…'
+        )
       } else if (latestEvent?.payload?.message) {
         setLiveHint(latestEvent.payload.message)
       } else if (wf.current_node) {
@@ -119,6 +129,7 @@ export default function App() {
   useEffect(() => {
     api.getDocuments().then(setDocuments).catch(console.error)
     api.health().then(setHealth).catch(console.error)
+    api.diagnostics().then(setDiagnostics).catch(console.error)
   }, [])
 
   useEffect(() => {
@@ -134,12 +145,14 @@ export default function App() {
         title: form.title,
         description: form.description,
         category: 'IT_HARDWARE',
+        industry: 'FINANCE',
         line_items: [{ description: form.item, quantity: Number(form.quantity), unit_of_measure: 'EA' }],
         constraints: {
           budget_usd: Number(form.budget_usd),
           delivery_days_max: Number(form.delivery_days_max),
           warranty_years_min: Number(form.warranty_years_min),
           preferred_supplier_tier: 'TIER_1',
+          industry: 'FINANCE',
         },
       })
       setWorkflowId(res.workflow_id)
@@ -246,6 +259,17 @@ export default function App() {
                     <span>{health.live_llm ? 'Live inference' : 'Offline mode'}</span>
                     <span>·</span>
                     <span>{documents.length} documents indexed</span>
+                    {diagnostics && (
+                      <>
+                        <span>·</span>
+                        <span className={diagnostics.status === 'ok' ? 'text-green-600' : 'text-amber-600'}>
+                          Diagnostics: {diagnostics.status}
+                          {diagnostics.checks?.vultr_vector_store?.ok ? ' · Vultr Vector Store ✓' : ''}
+                          {!diagnostics.checks?.vultr_rerank?.skipped &&
+                            (diagnostics.checks?.vultr_rerank?.ok ? ' · Vultron rerank ✓' : ' · Vultron rerank ✗')}
+                        </span>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -259,6 +283,11 @@ export default function App() {
                   <p className="text-sm text-muted-foreground">Start a request to view workflow progress.</p>
                 )}
                 <RetrievalList items={retrieval} />
+                <RetrievalAuditPanel
+                  audit={state?.retrieval_audit}
+                  vultrUsage={state?.vultr_usage}
+                  health={health}
+                />
                 {state?.plan?.retrieval_plan && (
                   <div>
                     <h3 className="section-title mb-3">Planning output</h3>

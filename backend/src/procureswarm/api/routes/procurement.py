@@ -56,14 +56,17 @@ async def create_procurement_request(
         raise HTTPException(503, "Database not seeded")
     tenant_id = tenant_row.id
     service = ProcurementService(db, settings)
+    constraints = body.constraints.model_dump()
+    constraints["industry"] = body.industry
     request, workflow = await service.create_request(
         tenant_id,
         {
             "title": body.title,
             "description": body.description,
             "category": body.category,
+            "industry": body.industry,
             "line_items": [li.model_dump() for li in body.line_items],
-            "constraints": body.constraints.model_dump(),
+            "constraints": constraints,
         },
     )
     await db.commit()

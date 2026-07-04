@@ -28,6 +28,8 @@ from procureswarm.domain.schemas import (
     WorkflowResponse,
 )
 from procureswarm.services.procurement import ProcurementService
+from procureswarm.services.report import generate_approval_memo
+from procureswarm.integrations.redis.blackboard import NegotiationBlackboard
 
 router = APIRouter(tags=["workflow"])
 
@@ -55,26 +57,24 @@ async def get_workflow_graph(workflow_id: uuid.UUID, db: Annotated[AsyncSession,
         raise HTTPException(404, "Workflow not found")
 
     node_order = [
-        "planning", "retrieve_planning", "retrieve_history", "strategy",
-        "negotiation_swarm", "retrieve_contracts", "finance", "risk",
-        "retrieve_regulations", "compliance", "decision", "approval", "report",
+        "planning", "evidence_gathering", "strategy", "negotiation_swarm",
+        "supplemental_evidence", "finance", "risk", "compliance",
+        "decision", "approval", "report",
     ]
     current = workflow.current_node or "planning"
     current_idx = node_order.index(current) if current in node_order else 0
 
     nodes = []
     labels = {
-        "planning": "Planning",
-        "retrieve_planning": "Retrieve Policies",
-        "retrieve_history": "Retrieve History",
-        "strategy": "Strategy",
+        "planning": "Planning Agent",
+        "evidence_gathering": "Retrieval Agent",
+        "strategy": "Strategy Agent",
         "negotiation_swarm": "Negotiation Swarm",
-        "retrieve_contracts": "Retrieve Contracts",
-        "finance": "Finance",
-        "risk": "Risk",
-        "retrieve_regulations": "Retrieve Regulations",
-        "compliance": "Compliance",
-        "decision": "Decision",
+        "supplemental_evidence": "Supplemental Retrieval",
+        "finance": "Finance Agent",
+        "risk": "Risk Agent",
+        "compliance": "Compliance Agent",
+        "decision": "Decision Agent",
         "approval": "Human Approval",
         "report": "Report",
     }
@@ -93,20 +93,27 @@ async def get_workflow_graph(workflow_id: uuid.UUID, db: Annotated[AsyncSession,
             status = "completed"
         nodes.append({"id": nid, "label": labels[nid], "status": status})
     edges = [
-        {"from": "planning", "to": "retrieve_planning"},
-        {"from": "retrieve_planning", "to": "retrieve_history"},
-        {"from": "retrieve_history", "to": "strategy"},
+        {"from": "planning", "to": "evidence_gathering"},
+        {"from": "evidence_gathering", "to": "strategy"},
         {"from": "strategy", "to": "negotiation_swarm"},
-        {"from": "negotiation_swarm", "to": "retrieve_contracts"},
-        {"from": "retrieve_contracts", "to": "finance"},
+        {"from": "negotiation_swarm", "to": "supplemental_evidence"},
+        {"from": "supplemental_evidence", "to": "finance"},
         {"from": "finance", "to": "risk"},
-        {"from": "risk", "to": "retrieve_regulations"},
-        {"from": "retrieve_regulations", "to": "compliance"},
+        {"from": "risk", "to": "compliance"},
         {"from": "compliance", "to": "decision"},
         {"from": "decision", "to": "approval"},
         {"from": "approval", "to": "report"},
     ]
-    return {"workflow_id": str(workflow_id), "current_node": current, "status": workflow.status, "nodes": nodes, "edges": edges}
+    snapshot = workflow.state_snapshot or {}
+    return {
+        "workflow_id": str(workflow_id),
+        "current_node": current,
+        "status": workflow.status,
+        "nodes": nodes,
+        "edges": edges,
+        "vultr_usage": snapshot.get("vultr_usage"),
+        "retrieval_audit": snapshot.get("retrieval_audit"),
+    }
 
 
 @router.get("/workflow/{workflow_id}/state")
@@ -115,6 +122,20 @@ async def get_workflow_state(workflow_id: uuid.UUID, db: Annotated[AsyncSession,
     if not workflow:
         raise HTTPException(404, "Workflow not found")
     return workflow.state_snapshot or {}
+
+
+@router.get("/workflow/{workflow_id}/retrieval-audit")
+async def get_retrieval_audit(workflow_id: uuid.UUID, db: Annotated[AsyncSession, Depends(get_db)]):
+    workflow = await db.get(Workflow, workflow_id)
+    if not workflow:
+        raise HTTPException(404, "Workflow not found")
+    snap = workflow.state_snapshot or {}
+    return {
+        "audit": snap.get("retrieval_audit", []),
+        "searches": len(snap.get("retrieval_results", [])),
+        "citations": len(snap.get("citations", [])),
+        "vultr_usage": snap.get("vultr_usage", {}),
+    }
 
 
 @router.get("/workflow/{workflow_id}/retrieval")
@@ -137,7 +158,12 @@ async def get_negotiation(workflow_id: uuid.UUID, db: Annotated[AsyncSession, De
     if not session:
         workflow = await db.get(Workflow, workflow_id)
         snap = (workflow.state_snapshot or {}) if workflow else {}
-        return snap.get("negotiation", {})
+        neg = snap.get("negotiation", {})
+        board = NegotiationBlackboard(get_settings())
+        live_board = await board.snapshot(str(workflow_id))
+        neg["board_posts"] = live_board.get("board_posts") or neg.get("board_posts", [])
+        neg["blackboard_backend"] = live_board.get("backend", neg.get("blackboard_backend"))
+        return neg
     offers = (await db.execute(select(NegotiationOffer).where(NegotiationOffer.session_id == session.id))).scalars().all()
     events = (await db.execute(select(NegotiationEvent).where(NegotiationEvent.session_id == session.id).order_by(NegotiationEvent.created_at))).scalars().all()
     supplier_names = {}
@@ -147,11 +173,14 @@ async def get_negotiation(workflow_id: uuid.UUID, db: Annotated[AsyncSession, De
             supplier_names[o.supplier_id] = s.name if s else "Unknown"
     workflow = await db.get(Workflow, workflow_id)
     snap_neg = ((workflow.state_snapshot or {}) if workflow else {}).get("negotiation", {})
+    board = NegotiationBlackboard(get_settings())
+    live_board = await board.snapshot(str(workflow_id))
     return {
-        "session_id": str(session.id),
-        "status": session.status,
-        "current_round": session.current_round,
-        "board_posts": snap_neg.get("board_posts", []),
+        "session_id": str(session.id) if session else None,
+        "status": session.status if session else snap_neg.get("status", "ACTIVE"),
+        "current_round": session.current_round if session else snap_neg.get("current_round"),
+        "board_posts": live_board.get("board_posts") or snap_neg.get("board_posts", []),
+        "blackboard_backend": live_board.get("backend", snap_neg.get("blackboard_backend")),
         "threads": snap_neg.get("threads", []),
         "offers": [
             {
@@ -273,3 +302,28 @@ async def submit_approval(
         status=workflow.status,
         message=f"Approval processed: {body.decision}",
     )
+
+
+@router.get("/workflow/{workflow_id}/blackboard")
+async def get_blackboard(
+    workflow_id: uuid.UUID,
+    settings: Annotated[Settings, Depends(get_settings)],
+):
+    board = NegotiationBlackboard(settings)
+    snap = await board.snapshot(str(workflow_id))
+    return snap
+
+
+@router.get("/workflow/{workflow_id}/memo")
+async def get_approval_memo(workflow_id: uuid.UUID, db: Annotated[AsyncSession, Depends(get_db)]):
+    workflow = await db.get(Workflow, workflow_id)
+    if not workflow:
+        raise HTTPException(404, "Workflow not found")
+    state = workflow.state_snapshot or {}
+    state["workflow_id"] = str(workflow_id)
+    if state.get("approval"):
+        state["approval"] = state["approval"]
+    memo = state.get("report", {}).get("approval_memo")
+    if not memo:
+        memo = generate_approval_memo(state)
+    return memo

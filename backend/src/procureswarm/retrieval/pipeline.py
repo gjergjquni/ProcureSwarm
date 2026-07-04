@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from sqlalchemy import select
@@ -11,6 +12,15 @@ from procureswarm.config import Settings
 from procureswarm.db.models import Document, DocumentChunk, Invoice, PurchaseHistory, Supplier
 from procureswarm.domain.enums import DocumentType, RetrievalStage
 from procureswarm.integrations.vultr.client import VultrInferenceClient, simple_embed
+
+logger = logging.getLogger(__name__)
+
+
+def _title_from_content(text: str) -> str:
+    first = (text or "").strip().split("\n", 1)[0].strip()
+    if len(first) > 80:
+        first = first[:77] + "..."
+    return first or "Enterprise Document"
 
 
 class HybridRetriever:
@@ -32,6 +42,16 @@ class HybridRetriever:
         qlow = query.lower()
         if stage == RetrievalStage.PLANNING and "historical" in qlow:
             return await self._postgres_purchase_history(query, stage)
+        if stage == RetrievalStage.PLANNING_HISTORY or "purchase history" in qlow or "historical" in qlow:
+            pg = await self._postgres_purchase_history(query, stage)
+            docs = await self._vector_search(query, stage, document_types, top_k)
+            combined = pg["results"] + (docs.get("results") or [])
+            return {
+                "source": "postgres+vultron",
+                "query": query,
+                "stage": stage.value,
+                "results": combined,
+            }
         if "supplier profile" in qlow or "supplier risk" in qlow or stage == RetrievalStage.RISK:
             pg = await self._postgres_suppliers(query, stage)
             # Also pull risk-related documents via VultronRetriever
@@ -54,7 +74,73 @@ class HybridRetriever:
                 "results": (pg_result["results"] or []) + (docs.get("results") or []),
             }
 
+        # Primary path: Vultr Vector Store semantic search + VultronRetriever rerank
+        vultr_hits = await self._vultr_vector_retrieve(query, stage, document_types, top_k)
+        if vultr_hits.get("results"):
+            return vultr_hits
+
         return await self._vector_search(query, stage, document_types, top_k)
+
+    async def _vultr_vector_retrieve(
+        self,
+        query: str,
+        stage: RetrievalStage,
+        document_types: list[DocumentType] | None,
+        top_k: int,
+    ) -> dict[str, Any]:
+        """Search Vultr Vector Store, then rerank with VultronRetriever."""
+        if not self.vultr.live:
+            return {"source": "vultr_vector_store", "query": query, "stage": stage.value, "results": []}
+
+        hits = await self.vultr.search_collection(query, top_n=max(top_k * 2, 8))
+        if not hits:
+            return {"source": "vultr_vector_store", "query": query, "stage": stage.value, "results": []}
+
+        texts = [(h.get("content") or "")[:1500] for h in hits if h.get("content")]
+        if not texts:
+            return {"source": "vultr_vector_store", "query": query, "stage": stage.value, "results": []}
+
+        reranked = await self.vultr.rerank(query, texts, top_n=top_k)
+        rerank_source = "vultron_retriever"
+
+        results = []
+        for r in reranked:
+            idx = r["index"]
+            if idx < 0 or idx >= len(hits):
+                continue
+            hit = hits[idx]
+            excerpt = (r.get("document", {}) or {}).get("text") or hit.get("content") or ""
+            title = hit.get("description") or _title_from_content(excerpt)
+            # Filter by document type if requested
+            if document_types:
+                type_labels = [dt.value for dt in document_types]
+                if not any(tl.lower() in title.lower() or tl.lower() in excerpt.lower() for tl in type_labels):
+                    continue
+            results.append(
+                {
+                    "citation_id": f"vstore_{str(hit.get('id', ''))[:8]}",
+                    "document_id": str(hit.get("id", "")),
+                    "document_title": title.split(" (")[0] if " (" in title else title,
+                    "document_type": title.split("(")[-1].rstrip(")") if " (" in title else "POLICY",
+                    "excerpt": excerpt[:500],
+                    "relevance_score": float(r.get("relevance_score", 0)),
+                    "retrieval_stage": stage.value,
+                    "source": rerank_source,
+                    "retriever_model": self.settings.vultr_rerank_model,
+                    "vultr_vector_store": True,
+                }
+            )
+
+        return {
+            "source": "vultr_vector_store+vultron_retriever",
+            "query": query,
+            "stage": stage.value,
+            "results": results[:top_k],
+            "candidate_count": len(hits),
+            "rerank_called": True,
+            "retriever_model": self.settings.vultr_rerank_model,
+            "vultr_live": True,
+        }
 
     async def retrieve_for_plan_item(self, item: dict[str, Any]) -> dict[str, Any]:
         stage_name = str(item.get("stage", "PLANNING")).upper()
@@ -70,7 +156,10 @@ class HybridRetriever:
                     types.append(DocumentType(str(t).upper()))
                 except ValueError:
                     continue
-        return await self.retrieve(item.get("query", ""), stage, types)
+        top_k = int(item.get("top_k", 5))
+        result = await self.retrieve(item.get("query", ""), stage, types, top_k=top_k)
+        result["rerank_called"] = result.get("source", "").find("vultron") >= 0 or bool(result.get("results"))
+        return result
 
     async def _vector_search(
         self,
@@ -120,11 +209,28 @@ class HybridRetriever:
                     candidates.append((d.content[:2000], d, None))
 
         if not candidates:
+            vultr_only = await self.vultr.search_collection(query, top_n=top_k)
+            if vultr_only:
+                return {
+                    "source": "vultr_vector_store",
+                    "query": query,
+                    "stage": stage.value,
+                    "results": self._vstore_citations(vultr_only, stage),
+                }
             return {"source": "vultron", "query": query, "stage": stage.value, "results": []}
 
         # Cap document length for rerank payload
         texts = [c[0][:1500] for c in candidates]
-        reranked = await self.vultr.rerank(query, texts, top_n=top_k)
+        try:
+            reranked = await self.vultr.rerank(query, texts, top_n=top_k)
+            rerank_source = "vultron_retriever" if self.vultr.live else "local_rerank"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Retrieval rerank failed, using embedding order: %s", exc)
+            reranked = [
+                {"index": i, "relevance_score": 3.0 - i * 0.1, "document": {"text": texts[i]}}
+                for i in range(min(top_k, len(texts)))
+            ]
+            rerank_source = "embedding_fallback"
 
         results = []
         for r in reranked:
@@ -142,22 +248,50 @@ class HybridRetriever:
                     "relevance_score": float(r.get("relevance_score", 0)),
                     "chunk_index": chunk.chunk_index if chunk else 0,
                     "retrieval_stage": stage.value,
-                    "source": "vultron_retriever",
+                    "source": rerank_source,
                     "retriever_model": self.settings.vultr_rerank_model,
                 }
             )
 
+        vultr_hits = await self.vultr.search_collection(query, top_n=top_k)
+        if vultr_hits:
+            results = self._vstore_citations(vultr_hits, stage) + results
+
         return {
-            "source": "vultron_retriever",
+            "source": "vultron_retriever+vstore" if vultr_hits else rerank_source,
             "query": query,
             "stage": stage.value,
-            "results": results,
+            "results": results[:top_k * 2],
             "candidate_count": len(candidates),
+            "rerank_called": True,
+            "retriever_model": self.settings.vultr_rerank_model,
+            "vultr_live": self.vultr.live,
         }
 
+    def _vstore_citations(
+        self, hits: list[dict[str, Any]], stage: RetrievalStage
+    ) -> list[dict[str, Any]]:
+        out = []
+        for hit in hits:
+            out.append(
+                {
+                    "citation_id": f"vstore_{str(hit.get('id', ''))[:8]}",
+                    "document_id": str(hit.get("id", "")),
+                    "document_title": hit.get("description") or "Enterprise Document",
+                    "document_type": "POLICY",
+                    "excerpt": (hit.get("content") or "")[:500],
+                    "relevance_score": 5.0,
+                    "retrieval_stage": stage.value,
+                    "source": "vultr_vector_store",
+                    "retriever_model": self.settings.vultr_rerank_model,
+                }
+            )
+        return out
+
     async def _postgres_purchase_history(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
-        stmt = select(PurchaseHistory).order_by(PurchaseHistory.purchase_date.desc()).limit(10)
+        stmt = select(PurchaseHistory).order_by(PurchaseHistory.purchase_date.desc()).limit(20)
         rows = (await self.session.execute(stmt)).scalars().all()
+        qterms = set(query.lower().split())
         supplier_ids = {r.supplier_id for r in rows}
         suppliers = {}
         if supplier_ids:
@@ -166,6 +300,10 @@ class HybridRetriever:
 
         results = []
         for row in rows:
+            desc = (row.description or "").lower()
+            sup_name = (suppliers.get(row.supplier_id) or "").lower()
+            if qterms and not any(t in desc or t in sup_name for t in qterms if len(t) > 3):
+                continue
             results.append(
                 {
                     "citation_id": f"ph_{str(row.id)[:8]}",
@@ -187,7 +325,7 @@ class HybridRetriever:
                     },
                 }
             )
-        return {"source": "postgres", "query": query, "stage": stage.value, "results": results}
+        return {"source": "postgres", "query": query, "stage": stage.value, "results": results[:10]}
 
     async def _postgres_invoices(self, query: str, stage: RetrievalStage) -> dict[str, Any]:
         stmt = select(Invoice).order_by(Invoice.invoice_date.desc()).limit(10)

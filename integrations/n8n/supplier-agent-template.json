@@ -1,0 +1,60 @@
+{
+  "name": "ProcureSwarm Supplier Agent (Template)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "dell",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "name": "buyer_message", "value": "={{ $json.body }}", "type": "string" },
+            { "name": "industry", "value": "={{ $json.context.industry }}", "type": "string" },
+            { "name": "round", "value": "={{ $json.round }}", "type": "number" },
+            { "name": "competitor", "value": "={{ $json.context.board_best }}", "type": "object" }
+          ]
+        }
+      },
+      "name": "Parse Envelope",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const industry = $input.first().json.industry || 'GENERAL';\nconst buyer = $input.first().json.buyer_message || '';\nconst competitor = $input.first().json.competitor;\nconst round = $input.first().json.round || 1;\n\nlet strategy = 'MATCH';\nlet aggressiveness = 0.4 + round * 0.1;\nif (competitor && competitor.unit_price_usd) {\n  strategy = 'UNDERCUT';\n  aggressiveness = 0.75;\n}\n\nconst message = competitor\n  ? `Thank you for your message. We reviewed the competitive landscape and can improve our offer versus ${competitor.supplier_name || 'the board leader'}. Let's discuss price and warranty.`\n  : `Thank you for the RFP in ${industry}. We are pleased to participate and will provide a competitive commercial proposal.`;\n\nreturn [{\n  json: {\n    message,\n    strategy,\n    price_aggressiveness: Math.min(aggressiveness, 0.95),\n    match_competitor: !!competitor,\n    add_value: round >= 2,\n    extend_terms: round >= 3,\n    warranty_years: round >= 2 ? 4 : 3,\n    internal_rationale: `Round ${round} strategy ${strategy} for ${industry}`,\n    concessions: round >= 2 ? ['extended warranty'] : [],\n    agent_name: 'Dell n8n Agent'\n  }\n}];"
+      },
+      "name": "Supplier Agent Logic",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [690, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}"
+      },
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [910, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": { "main": [[{ "node": "Parse Envelope", "type": "main", "index": 0 }]] },
+    "Parse Envelope": { "main": [[{ "node": "Supplier Agent Logic", "type": "main", "index": 0 }]] },
+    "Supplier Agent Logic": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] }
+  },
+  "meta": {
+    "description": "One workflow per supplier webhook path: dell | lenovo | hp | apple. Buyer agents stay in ProcureSwarm."
+  }
+}

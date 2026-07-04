@@ -22,6 +22,54 @@ from procureswarm.integrations.vultr.client import simple_embed
 ROOT = Path(__file__).resolve().parents[4]
 DOCS_DIR = ROOT / "data" / "documents"
 
+SUPPLIER_WEBHOOK_ATTRS: dict[str, str] = {
+    "Dell Technologies": "n8n_webhook_dell",
+    "Lenovo Enterprise": "n8n_webhook_lenovo",
+    "HP Business Solutions": "n8n_webhook_hp",
+    "Apple Inc.": "n8n_webhook_apple",
+}
+
+
+def _integration_from_url(url: str) -> dict:
+    return {
+        "type": "n8n_webhook",
+        "webhook_url": url.strip(),
+        "enabled": True,
+        "channel_label": "n8n Supplier Agent",
+    }
+
+
+async def sync_webhook_integrations(session: AsyncSession) -> dict[str, str]:
+    """Apply .env n8n webhook URLs to supplier records (no DB re-seed required)."""
+    from procureswarm.config import get_settings
+
+    settings = get_settings()
+    updated: dict[str, str] = {}
+    rows = (await session.execute(select(Supplier))).scalars().all()
+    for supplier in rows:
+        if supplier.name == "TechSupply Global":
+            supplier.name = "Apple Inc."
+            supplier.negotiation_style = NegotiationStyle.VALUE_ADD.value
+            profile = dict(supplier.profile or {})
+            profile.update(
+                {
+                    "summary": "Apple Inc. is a preferred enterprise supplier for Mac and device fleet programs.",
+                    "specialties": ["Mac fleet", "AppleCare enterprise", "device lifecycle"],
+                }
+            )
+            supplier.profile = profile
+        attr = SUPPLIER_WEBHOOK_ATTRS.get(supplier.name)
+        persona = dict(supplier.persona_config or {})
+        if attr:
+            url = (getattr(settings, attr, "") or "").strip()
+            if url:
+                persona["integration"] = _integration_from_url(url)
+                updated[supplier.name] = url
+            else:
+                persona.pop("integration", None)
+        supplier.persona_config = persona
+    return updated
+
 
 def _hash_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
@@ -51,14 +99,22 @@ async def seed_all(session: AsyncSession) -> dict:
     await session.flush()
 
     suppliers_data = [
-        ("Dell Technologies", SupplierTier.TIER_1, NegotiationStyle.PRICE_LEADER, 920, 780, True),
-        ("Lenovo Enterprise", SupplierTier.TIER_1, NegotiationStyle.VALUE_ADD, 900, 770, True),
-        ("HP Business Solutions", SupplierTier.TIER_1, NegotiationStyle.AGGRESSIVE, 880, 750, False),
-        ("TechSupply Global", SupplierTier.TIER_1, NegotiationStyle.RELATIONSHIP, 870, 760, True),
+        ("Dell Technologies", SupplierTier.TIER_1, NegotiationStyle.PRICE_LEADER, 920, 780, True, "n8n_webhook_dell"),
+        ("Lenovo Enterprise", SupplierTier.TIER_1, NegotiationStyle.VALUE_ADD, 900, 770, True, "n8n_webhook_lenovo"),
+        ("HP Business Solutions", SupplierTier.TIER_1, NegotiationStyle.AGGRESSIVE, 880, 750, False, "n8n_webhook_hp"),
+        ("Apple Inc.", SupplierTier.TIER_1, NegotiationStyle.VALUE_ADD, 950, 820, True, "n8n_webhook_apple"),
     ]
 
+    from procureswarm.config import get_settings
+
+    settings = get_settings()
+
     suppliers = []
-    for name, tier, style, base, min_p, preferred in suppliers_data:
+    for name, tier, style, base, min_p, preferred, webhook_attr in suppliers_data:
+        webhook_url = (getattr(settings, webhook_attr, "") or "") if webhook_attr else ""
+        persona_config: dict = {"business_goals": ["win volume deal", "expand services"]}
+        if webhook_url.strip():
+            persona_config["integration"] = _integration_from_url(webhook_url)
         s = Supplier(
             tenant_id=tenant.id,
             name=name,
@@ -74,10 +130,10 @@ async def seed_all(session: AsyncSession) -> dict:
             risk_score=0.15 if preferred else 0.25,
             reliability_score=0.92 if preferred else 0.85,
             is_preferred=preferred,
-            persona_config={"business_goals": ["win volume deal", "expand services"]},
+            persona_config=persona_config,
             profile={
-                "summary": f"{name} is a {'preferred' if preferred else 'approved'} enterprise IT supplier.",
-                "specialties": ["laptops", "desktops", "workstations"],
+                "summary": f"{name} is a {'preferred' if preferred else 'approved'} enterprise supplier.",
+                "specialties": ["general procurement", "volume supply", "B2B contracts"],
                 "years_active": 15,
             },
         )
@@ -119,7 +175,18 @@ async def seed_all(session: AsyncSession) -> dict:
         )
 
     await session.flush()
+    from procureswarm.config import get_settings
+    from procureswarm.integrations.vultr.vector_sync import sync_documents_to_vultr
+
+    await sync_documents_to_vultr(session, get_settings())
     return {"tenant_id": str(tenant.id), "user_id": str(user.id), "suppliers": len(suppliers)}
+
+
+async def _sync_vultr_vector_store(session: AsyncSession) -> None:
+    from procureswarm.config import get_settings
+    from procureswarm.integrations.vultr.vector_sync import sync_documents_to_vultr
+
+    await sync_documents_to_vultr(session, get_settings())
 
 
 def _generate_documents(docs_dir: Path, suppliers: list) -> None:
@@ -169,7 +236,7 @@ Category: IT Hardware
 | $25,001 - $50,000 | Procurement Director  | 3 quotes, competitive bidding   |
 | $50,001+          | CFO + Director        | Full RFP, compliance review     |
 
-Tier 1 Preferred Vendors: Dell Technologies, Lenovo Enterprise, TechSupply Global
+Tier 1 Preferred Vendors: Dell Technologies, Lenovo Enterprise, Apple Inc.
 """
     (policies / "approval_matrix.md").write_text(approval_matrix.strip())
 
@@ -178,7 +245,7 @@ ACME CORPORATION PREFERRED SUPPLIER LIST - IT HARDWARE
 Tier 1 (Preferred):
 - Dell Technologies (MSA-2024-DELL)
 - Lenovo Enterprise (MSA-2024-LENOVO)
-- TechSupply Global (MSA-2024-TSG)
+- Apple Inc. (MSA-2024-APPLE)
 
 Tier 2 (Approved):
 - HP Business Solutions (MSA-2024-HP)

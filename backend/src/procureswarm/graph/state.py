@@ -24,6 +24,9 @@ class ProcurementState(TypedDict, total=False):
     events: Annotated[list[dict[str, Any]], operator.add]
     errors: Annotated[list[str], operator.add]
     awaiting_approval: bool
+    retrieval_audit: Annotated[list[dict[str, Any]], operator.add]
+    vultr_usage: dict[str, Any]
+    tool_invocations: Annotated[list[dict[str, Any]], operator.add]
     timestamps: dict[str, str]
 
 
@@ -51,5 +54,8 @@ def new_state(workflow_id: str, request_id: str, request: dict[str, Any]) -> Pro
         events=[],
         errors=[],
         awaiting_approval=False,
+        retrieval_audit=[],
+        vultr_usage={},
+        tool_invocations=[],
         timestamps={"started": now},
     )

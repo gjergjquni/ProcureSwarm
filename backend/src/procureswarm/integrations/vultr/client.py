@@ -18,20 +18,40 @@ logger = logging.getLogger(__name__)
 class VultrInferenceClient:
     """Low-level Vultr client. VultronRetriever is used ONLY for document ranking."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, api_key: str | None = None) -> None:
         self.settings = settings
         self.base_url = settings.vultr_inference_base_url.rstrip("/")
-        self.api_key = settings.inference_api_key
+        self._api_key = (api_key or settings.vultr_inference_api_key or "").strip()
+
+    async def ensure_api_key(self) -> str:
+        """Resolve and cache a working Serverless Inference key."""
+        if self._api_key:
+            from procureswarm.integrations.vultr.auth import _validate_inference_key
+
+            if await _validate_inference_key(self.base_url, self._api_key):
+                return self._api_key
+        from procureswarm.integrations.vultr.auth import resolve_inference_api_key
+
+        self._api_key = await resolve_inference_api_key(self.settings)
+        return self._api_key
+
+    @property
+    def api_key(self) -> str:
+        return self._api_key
 
     def _headers(self) -> dict[str, str]:
         return {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
 
     @property
     def live(self) -> bool:
-        return bool(self.api_key) and not self.settings.demo_mode
+        if self.settings.demo_mode:
+            return False
+        return bool(
+            self._api_key or self.settings.vultr_inference_api_key or self.settings.vultr_api_key
+        )
 
     async def chat_completion(
         self,
@@ -79,7 +99,7 @@ class VultrInferenceClient:
         if not self.live:
             return self._demo_rerank(query, documents, top_n)
 
-        # VultronRetriever accepts plain text strings for text docs
+        await self.ensure_api_key()
         payload = {
             "model": model or self.settings.vultr_rerank_model,
             "query": query,
@@ -87,29 +107,41 @@ class VultrInferenceClient:
             "top_n": min(top_n, len(documents)),
         }
 
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/rerank",
-                headers=self._headers(),
-                json=payload,
-            )
-            resp.raise_for_status()
-            results = resp.json().get("results", [])
-            # Normalize shape
-            normalized = []
-            for r in results:
-                doc = r.get("document") or {}
-                text = doc.get("text") if isinstance(doc, dict) else str(doc)
-                if text is None and isinstance(doc, dict):
-                    text = documents[r["index"]] if r.get("index", -1) < len(documents) else ""
-                normalized.append(
-                    {
-                        "index": r["index"],
-                        "relevance_score": float(r.get("relevance_score", 0)),
-                        "document": {"text": text or documents[r["index"]]},
-                    }
+        try:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/rerank",
+                    headers=self._headers(),
+                    json=payload,
                 )
-            return normalized
+                resp.raise_for_status()
+                results = resp.json().get("results", [])
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text[:200] if exc.response is not None else str(exc)
+            logger.warning(
+                "VultronRetriever rerank failed (%s) — using local keyword fallback: %s",
+                exc.response.status_code if exc.response else "?",
+                detail,
+            )
+            return self._demo_rerank(query, documents, top_n)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("VultronRetriever rerank error — using local fallback: %s", exc)
+            return self._demo_rerank(query, documents, top_n)
+
+        normalized = []
+        for r in results:
+            doc = r.get("document") or {}
+            text = doc.get("text") if isinstance(doc, dict) else str(doc)
+            if text is None and isinstance(doc, dict):
+                text = documents[r["index"]] if r.get("index", -1) < len(documents) else ""
+            normalized.append(
+                {
+                    "index": r["index"],
+                    "relevance_score": float(r.get("relevance_score", 0)),
+                    "document": {"text": text or documents[r["index"]]},
+                }
+            )
+        return normalized
 
     async def rerank_images(
         self,
@@ -156,6 +188,89 @@ class VultrInferenceClient:
             {"index": idx, "relevance_score": score, "document": {"text": documents[idx]}}
             for idx, score in scored[:top_n]
         ]
+
+    async def create_collection(self, name: str) -> str | None:
+        if not self.live:
+            return None
+        await self.ensure_api_key()
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/vector_store",
+                headers=self._headers(),
+                json={"name": name},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("id") or data.get("collection", {}).get("id")
+
+    async def add_collection_item(
+        self, collection_id: str, content: str, description: str = ""
+    ) -> None:
+        if not self.live or not collection_id:
+            return
+        await self.ensure_api_key()
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/vector_store/{collection_id}/items",
+                headers=self._headers(),
+                json={"content": content[:8000], "description": description[:500]},
+            )
+            resp.raise_for_status()
+
+    async def search_collection(self, query: str, top_n: int = 5) -> list[dict[str, Any]]:
+        collection_id = self.settings.vultr_vector_collection_id
+        if not collection_id:
+            collection_id = await self._collection_id_from_redis()
+        if not self.live or not collection_id:
+            return []
+        await self.ensure_api_key()
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/vector_store/{collection_id}/search",
+                    headers=self._headers(),
+                    json={"input": query, "top_n": top_n},
+                )
+                resp.raise_for_status()
+                return resp.json().get("results", [])[:top_n]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Vultr vector store search failed: %s", exc)
+            return []
+
+    async def list_collections(self) -> list[dict[str, Any]]:
+        if not self.live:
+            return []
+        await self.ensure_api_key()
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                f"{self.base_url}/vector_store",
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, list) else data.get("collections", [])
+
+    async def _collection_id_from_redis(self) -> str | None:
+        try:
+            from procureswarm.integrations.redis.client import get_redis
+
+            client = await get_redis(self.settings)
+            if client:
+                cid = await client.get("procureswarm:vultr_collection_id")
+                return cid or None
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    async def store_collection_id(self, collection_id: str) -> None:
+        try:
+            from procureswarm.integrations.redis.client import get_redis
+
+            client = await get_redis(self.settings)
+            if client and collection_id:
+                await client.set("procureswarm:vultr_collection_id", collection_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not store collection id in Redis: %s", exc)
 
 
 def simple_embed(text: str, dim: int = 384) -> list[float]:
